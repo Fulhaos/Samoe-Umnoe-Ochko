@@ -421,5 +421,430 @@ function handleHostMessage(conn, msg) {
     processPlayerAction(conn.peer, msg.action, msg.amount);
   }
 }
+function drawQuestionFromPool() {
+  const full = getFullPool(gameState.includeMath);
+  const used = getUsedIds();
+  let avail = full.filter(q => !used.has(q.id));
+  if (avail.length === 0) {
+    alert("Все вопросы в пуле закончились! Нажмите Сброс сыгранных или импортируйте новые.");
+    avail = full;
+  }
+  const chosen = avail[Math.floor(Math.random() * avail.length)];
+  used.add(chosen.id);
+  saveUsedIds(used);
+  updatePoolStats();
+  return { id: chosen.id, q: chosen.q, a: chosen.a };
+}
+
+function startRound() {
+  if (gameState.players.length < 2) return;
+  gameState.roundNum++;
+  gameState.dealerIdx = (gameState.dealerIdx + 1) % gameState.players.length;
+  gameState.pot = 0; gameState.currentBet = 0; gameState.sharedQuestions = new Array();
+  gameState.players.forEach(p => {
+    p.bet = 0; p.folded = (gameState.chipMode === "virtual" && p.stack <= 0);
+    p.stood = false; p.questions = new Array(); p.drafts = {}; p.answeredCurrent = false;
+  });
+  if (gameState.chipMode === "virtual" && gameState.players.filter(p => !p.folded).length >= 2) {
+    postBlind((gameState.dealerIdx + 1) % gameState.players.length, gameState.sb);
+    postBlind((gameState.dealerIdx + 2) % gameState.players.length, gameState.sb * 2);
+    gameState.currentBet = gameState.sb * 2;
+  }
+  const q1 = drawQuestionFromPool();
+  gameState.sharedQuestions.push(q1);
+  gameState.activeQuestion = q1;
+  gameState.phase = "SHARED_1";
+  gameState.players.forEach(p => { if (!p.folded) p.questions.push(q1); });
+  document.getElementById("host-lobby-actions").classList.add("hidden");
+  document.getElementById("host-round-panel").classList.remove("hidden");
+  broadcastState();
+}
+
+function postBlind(idx, amount) {
+  const p = gameState.players[idx];
+  if (!p) return;
+  const actual = Math.min(p.stack, amount);
+  p.stack -= actual; p.bet += actual; gameState.pot += actual;
+}
+function nextHostStep() {
+  if (gameState.phase === "SHARED_1") {
+    const q2 = drawQuestionFromPool();
+    gameState.sharedQuestions.push(q2);
+    gameState.activeQuestion = q2;
+    gameState.phase = "SHARED_2";
+    gameState.players.forEach(p => { p.answeredCurrent = false; if (!p.folded) p.questions.push(q2); });
+    broadcastState();
+  } else if (gameState.phase === "SHARED_2") {
+    gameState.phase = "DRAW";
+    gameState.activeQuestion = null;
+    gameState.players.forEach(p => { p.answeredCurrent = false; });
+    gameState.turnIdx = findNextActivePlayer((gameState.dealerIdx + 2) % gameState.players.length, p => !p.folded && !p.stood);
+    if (gameState.turnIdx === -1) startBettingPhase();
+    else broadcastState();
+  }
+}
+
+function findNextActivePlayer(startIdx, predicate) {
+  const n = gameState.players.length;
+  for (let i = 0; i < n; i++) {
+    const idx = (startIdx + i) % n;
+    if (predicate(gameState.players[idx])) return idx;
+  }
+  return -1;
+}
+
+function processPlayerAction(peerId, action, amount) {
+  const idx = gameState.players.findIndex(p => p.id === peerId);
+  if (idx === -1) return;
+  const p = gameState.players[idx];
+
+  if (gameState.phase === "DRAW" && idx === gameState.turnIdx) {
+    if (action === "DRAW_MORE") {
+      const q = drawQuestionFromPool();
+      p.questions.push(q); p.answeredCurrent = false; gameState.activeQuestion = q;
+      broadcastState();
+    } else if (action === "STAND") {
+      p.stood = true; gameState.activeQuestion = null;
+      const next = findNextActivePlayer((idx + 1) % gameState.players.length, x => !x.folded && !x.stood);
+      if (next === -1) startBettingPhase();
+      else { gameState.turnIdx = next; broadcastState(); }
+    }
+  } else if (gameState.phase === "BETTING") {
+    if (gameState.chipMode === "real") {
+      if (action === "FOLD") {
+        p.folded = true;
+        if (gameState.players.filter(x => !x.folded).length <= 1) startShowdown();
+        else broadcastState();
+      }
+      return;
+    }
+    if (idx !== gameState.turnIdx) return;
+    if (action === "FOLD") { p.folded = true; p.actedInBet = true; }
+    else if (action === "CALL") {
+      const actual = Math.min(p.stack, Math.max(0, gameState.currentBet - p.bet));
+      p.stack -= actual; p.bet += actual; gameState.pot += actual; p.actedInBet = true;
+    } else if (action === "RAISE") {
+      const raiseTo = Math.max(gameState.currentBet + gameState.sb * 2, parseInt(amount, 10) || 0);
+      const actual = Math.min(p.stack, Math.max(0, raiseTo - p.bet));
+      p.stack -= actual; p.bet += actual; gameState.pot += actual;
+      if (p.bet > gameState.currentBet) {
+        gameState.currentBet = p.bet;
+        gameState.players.forEach(x => { if (!x.folded && x.stack > 0) x.actedInBet = false; });
+      }
+      p.actedInBet = true;
+    }
+    const alive = gameState.players.filter(x => !x.folded);
+    if (alive.length <= 1) { startShowdown(); return; }
+    const needAction = alive.filter(x => x.stack > 0 && (!x.actedInBet || x.bet < gameState.currentBet));
+    if (needAction.length === 0) startShowdown();
+    else {
+      gameState.turnIdx = findNextActivePlayer((idx + 1) % gameState.players.length, x => !x.folded && x.stack > 0 && (!x.actedInBet || x.bet < gameState.currentBet));
+      broadcastState();
+    }
+  }
+}
+function startBettingPhase() {
+  gameState.phase = "BETTING"; gameState.activeQuestion = null;
+  if (gameState.players.filter(x => !x.folded).length <= 1) { startShowdown(); return; }
+  if (gameState.chipMode === "virtual") {
+    gameState.players.forEach(p => { p.actedInBet = false; });
+    gameState.turnIdx = findNextActivePlayer((gameState.dealerIdx + 1) % gameState.players.length, x => !x.folded && x.stack > 0);
+    if (gameState.turnIdx === -1) { startShowdown(); return; }
+  } else gameState.turnIdx = -1;
+  broadcastState();
+}
+
+function startShowdown() {
+  gameState.phase = "SHOWDOWN"; gameState.activeQuestion = null; gameState.turnIdx = -1;
+  const alive = gameState.players.filter(p => !p.folded);
+  alive.forEach(p => {
+    p.realSum = p.questions.reduce((acc, q) => acc + q.a, 0);
+    p.busted = p.realSum > 21;
+  });
+  const valid = alive.filter(p => !p.busted);
+  let winners = new Array();
+  if (valid.length > 0) {
+    const best = Math.max.apply(null, valid.map(p => p.realSum));
+    winners = valid.filter(p => p.realSum === best);
+  } else if (alive.length > 0) {
+    const minBust = Math.min.apply(null, alive.map(p => p.realSum));
+    winners = alive.filter(p => p.realSum === minBust);
+  }
+  gameState.winnerIds = winners.map(w => w.id);
+  if (gameState.chipMode === "virtual" && winners.length > 0 && gameState.pot > 0) {
+    const share = Math.floor(gameState.pot / winners.length);
+    winners.forEach(w => { w.stack += share; });
+  }
+  broadcastState();
+}
+
+function broadcastState() {
+  renderHostUI();
+  gameState.players.forEach((p, idx) => {
+    const conn = connections[p.id];
+    if (!conn || !conn.open) return;
+    const safePlayers = gameState.players.map((pl, i) => ({
+      id: pl.id, name: pl.name, stack: pl.stack, bet: pl.bet, folded: pl.folded,
+      stood: pl.stood, isDealer: i === gameState.dealerIdx, qCount: pl.questions.length,
+      realSum: gameState.phase === "SHOWDOWN" ? pl.realSum : null,
+      busted: gameState.phase === "SHOWDOWN" ? pl.busted : false
+    }));
+    const mySafeQuestions = p.questions.map(q => ({
+      id: q.id, q: q.q, a: gameState.phase === "SHOWDOWN" ? q.a : null
+    }));
+    conn.send({
+      type: "STATE",
+      state: {
+        chipMode: gameState.chipMode, sb: gameState.sb, roundNum: gameState.roundNum,
+        phase: gameState.phase, pot: gameState.pot, currentBet: gameState.currentBet,
+        isMyTurn: idx === gameState.turnIdx,
+        turnPlayerName: gameState.turnIdx >= 0 ? gameState.players[gameState.turnIdx].name : "",
+        activeQId: gameState.activeQuestion ? gameState.activeQuestion.id : null,
+        myQuestions: mySafeQuestions, myDrafts: p.drafts, myFolded: p.folded,
+        myStack: p.stack, myBet: p.bet, players: safePlayers, winnerIds: gameState.winnerIds || new Array()
+      }
+    });
+  });
+}
+
+function makeBtn(text, cls, fn) {
+  const b = document.createElement("button");
+  b.className = "btn " + cls;
+  b.textContent = text;
+  b.onclick = fn;
+  return b;
+}
+function renderHostUI() {
+  document.getElementById("host-player-count").textContent = gameState.players.length;
+  document.getElementById("btn-start-round").disabled = gameState.players.length < 2;
+  const potEl = document.getElementById("host-pot-display");
+  if (gameState.chipMode === "virtual" && gameState.phase !== "LOBBY") {
+    potEl.classList.remove("hidden");
+    potEl.textContent = "Банк: " + gameState.pot + " (Ставка: " + gameState.currentBet + ")";
+  } else potEl.classList.add("hidden");
+
+  const phaseNames = { LOBBY:"Лобби", SHARED_1:"1-й общий вопрос", SHARED_2:"2-й общий вопрос", DRAW:"Добор вопросов", BETTING:"Торги", SHOWDOWN:"Вскрытие" };
+  document.getElementById("host-phase-badge").textContent = "Раунд " + gameState.roundNum + " • " + (phaseNames[gameState.phase] || "");
+
+  const qBox = document.getElementById("host-current-q");
+  if (gameState.activeQuestion) {
+    qBox.classList.remove("hidden");
+    document.getElementById("host-q-label").textContent = gameState.phase === "DRAW" ? ("Личный вопрос: " + gameState.players[gameState.turnIdx].name) : "Общий вопрос для всех";
+    document.getElementById("host-q-text").textContent = gameState.activeQuestion.q;
+    document.getElementById("host-q-ans").textContent = "Правильный ответ: " + gameState.activeQuestion.a;
+  } else qBox.classList.add("hidden");
+
+  const actBox = document.getElementById("host-action-buttons");
+  actBox.innerHTML = "";
+  if (gameState.phase === "SHARED_1") actBox.appendChild(makeBtn("Задать 2-й общий вопрос", "btn-accent", nextHostStep));
+  else if (gameState.phase === "SHARED_2") actBox.appendChild(makeBtn("Перейти к добору вопросов", "btn-accent", nextHostStep));
+  else if (gameState.phase === "DRAW") {
+    const curP = gameState.players[gameState.turnIdx];
+    const info = document.createElement("div");
+    info.style.cssText = "text-align:center; margin-bottom:8px; font-weight:700;";
+    info.textContent = "Сейчас решает: " + (curP ? curP.name : "");
+    actBox.appendChild(info);
+    actBox.appendChild(makeBtn("Перейти к торгам", "btn-gray", startBettingPhase));
+  } else if (gameState.phase === "BETTING") {
+    if (gameState.chipMode === "virtual") {
+      const curP = gameState.players[gameState.turnIdx];
+      const info = document.createElement("div");
+      info.style.cssText = "text-align:center; margin-bottom:8px; font-weight:700;";
+      info.textContent = "Ход торгов: " + (curP ? curP.name : "");
+      actBox.appendChild(info);
+      actBox.appendChild(makeBtn("Завершить торги и вскрыться", "btn-gray", startShowdown));
+    } else {
+      actBox.appendChild(makeBtn("Вскрыться (Посчитать очки)", "btn-green", startShowdown));
+    }
+  } else if (gameState.phase === "SHOWDOWN") {
+    actBox.appendChild(makeBtn("Начать следующий раунд", "btn-accent", startRound));
+  }
+
+  const listEl = document.getElementById("host-players-list");
+  listEl.innerHTML = "";
+  const wIds = gameState.winnerIds || new Array();
+  gameState.players.forEach((p, idx) => {
+    const isTurn = idx === gameState.turnIdx;
+    const isWinner = gameState.phase === "SHOWDOWN" && wIds.includes(p.id);
+    const div = document.createElement("div");
+    div.className = "player-item" + (isTurn ? " active-turn" : "") + (p.folded ? " folded" : "");
+
+    const left = document.createElement("div");
+    const title = document.createElement("b");
+    title.textContent = (idx === gameState.dealerIdx ? "[D] " : "") + p.name;
+    const sub = document.createElement("div");
+    sub.style.cssText = "font-size:0.8rem; color:var(--muted);";
+    sub.textContent = gameState.chipMode === "virtual" ? (p.stack + " фишек (ставка " + p.bet + ")") : (p.questions.length + " вопр.");
+    left.appendChild(title); left.appendChild(sub);
+
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    if (p.folded) { badge.className = "badge badge-red"; badge.textContent = "ПАС"; }
+    else if (gameState.phase === "SHARED_1" || gameState.phase === "SHARED_2") {
+      badge.className = p.answeredCurrent ? "badge badge-green" : "badge";
+      badge.textContent = p.answeredCurrent ? "Ответил" : "Думает...";
+    } else if (gameState.phase === "DRAW") {
+      badge.className = p.stood ? "badge badge-green" : "badge";
+      badge.textContent = p.stood ? ("Хватит (" + p.questions.length + ")") : (p.questions.length + " вопр.");
+    } else if (gameState.phase === "SHOWDOWN") {
+      badge.className = "badge " + (p.busted ? "badge-red" : "badge-accent");
+      badge.textContent = "Сумма: " + p.realSum + (isWinner ? " ПОБЕДА!" : "");
+    }
+    div.appendChild(left); div.appendChild(badge);
+    listEl.appendChild(div);
+  });
+}
+function joinRoom() {
+  const name = document.getElementById("join-name").value.trim();
+  const code = document.getElementById("join-code").value.trim().toUpperCase();
+  if (!name || !code) { alert("Введите имя и код комнаты!"); return; }
+  document.getElementById("join-status").textContent = "Подключаемся...";
+  peer = new Peer();
+  peer.on("open", () => {
+    hostConn = peer.connect("ochko-room-" + code);
+    hostConn.on("open", () => {
+      hostConn.send({ type: "JOIN", name: name });
+      hideAllScreens();
+      document.getElementById("screen-player-game").classList.remove("hidden");
+      document.getElementById("pl-name").textContent = name;
+    });
+    hostConn.on("data", msg => {
+      if (msg.type === "ERROR") { alert(msg.text); goHome(); }
+      else if (msg.type === "STATE") renderPlayerUI(msg.state);
+    });
+    hostConn.on("close", () => { document.getElementById("pl-status-text").textContent = "Связь потеряна. Обновите страницу."; });
+  });
+  peer.on("error", () => { document.getElementById("join-status").textContent = "Комната не найдена!"; });
+}
+
+function sendDraftAnswer(qId, val) { if (hostConn && hostConn.open) hostConn.send({ type: "DRAFT_ANSWER", qId: qId, val: val }); }
+function sendPlayerAction(action, amount) { if (hostConn && hostConn.open) hostConn.send({ type: "PLAYER_ACTION", action: action, amount: amount || 0 }); }
+function sendRaise() { sendPlayerAction("RAISE", parseInt(document.getElementById("pl-raise-input").value, 10)); }
+
+function renderPlayerUI(st) {
+  const stackBox = document.getElementById("pl-stack-box");
+  const potBanner = document.getElementById("pl-pot-banner");
+  if (st.chipMode === "virtual") {
+    stackBox.classList.remove("hidden");
+    document.getElementById("pl-stack").textContent = st.myStack;
+    if (st.phase !== "LOBBY") {
+      potBanner.classList.remove("hidden");
+      potBanner.textContent = "Банк: " + st.pot + " | Ставка: " + st.currentBet + " (твоя: " + st.myBet + ")";
+    } else potBanner.classList.add("hidden");
+  } else { stackBox.classList.add("hidden"); potBanner.classList.add("hidden"); }
+
+  const statusEl = document.getElementById("pl-status-text");
+  if (st.phase === "LOBBY") statusEl.textContent = "Вы за столом! Игроков: " + st.players.length + ". Ждём старт...";
+  else if (st.myFolded) statusEl.textContent = "Вы спасовали в этом раунде. Ждём вскрытие.";
+  else if (st.phase === "SHARED_1") statusEl.textContent = "1-й общий вопрос! Выберите число от 1 до 11.";
+  else if (st.phase === "SHARED_2") statusEl.textContent = "2-й общий вопрос! Выберите число от 1 до 11.";
+  else if (st.phase === "DRAW") statusEl.textContent = st.isMyTurn ? "Ваш ход! Нужен ли ещё вопрос?" : ("Добор вопросов. Думает: " + st.turnPlayerName);
+  else if (st.phase === "BETTING") statusEl.textContent = st.chipMode === "real" ? "Торгуйтесь живыми фишками на столе!" : (st.isMyTurn ? "Ваш ход в торгах!" : ("Торги. Ходит: " + st.turnPlayerName));
+  else if (st.phase === "SHOWDOWN") statusEl.textContent = "Раунд завершён! Итоги ниже.";
+
+  const qCard = document.getElementById("pl-questions-card");
+  if (st.myQuestions && st.myQuestions.length > 0) {
+    qCard.classList.remove("hidden");
+    let draftSum = 0;
+    const qListEl = document.getElementById("pl-questions-list");
+    qListEl.innerHTML = "";
+    st.myQuestions.forEach((q, idx) => {
+      const myVal = st.myDrafts[q.id];
+      if (myVal) draftSum += myVal;
+      const div = document.createElement("div");
+      div.className = "q-box";
+      const lbl = document.createElement("div");
+      lbl.style.cssText = "font-size:0.8rem; color:var(--muted);";
+      lbl.textContent = "Вопрос #" + (idx + 1);
+      const qt = document.createElement("div");
+      qt.className = "q-text";
+      qt.textContent = q.q;
+      const dr = document.createElement("div");
+      dr.style.cssText = "margin-top:6px; font-size:0.9rem; color:var(--accent); font-weight:700;";
+      dr.textContent = "Твой черновик: " + (myVal || "не выбрано");
+      div.appendChild(lbl); div.appendChild(qt); div.appendChild(dr);
+      if (st.phase === "SHOWDOWN") {
+        const ans = document.createElement("div");
+        ans.className = "q-ans";
+        ans.textContent = "Реальный ответ: " + q.a;
+        div.appendChild(ans);
+      }
+      qListEl.appendChild(div);
+    });
+    document.getElementById("pl-draft-sum").textContent = draftSum;
+    document.getElementById("pl-draw-draft").textContent = draftSum;
+  } else qCard.classList.add("hidden");
+
+  const numCard = document.getElementById("pl-numpad-card");
+  const canAns = !st.myFolded && st.activeQId && st.myQuestions.some(q => q.id === st.activeQId);
+  if (canAns && (st.phase === "SHARED_1" || st.phase === "SHARED_2" || (st.phase === "DRAW" && st.isMyTurn))) {
+    numCard.classList.remove("hidden");
+    const pad = document.getElementById("pl-numpad");
+    pad.innerHTML = "";
+    const curSel = st.myDrafts[st.activeQId];
+    for (let n = 1; n <= 11; n++) {
+      const b = document.createElement("button");
+      b.className = "num-btn" + (curSel === n ? " selected" : "");
+      b.textContent = n;
+      b.onclick = () => sendDraftAnswer(st.activeQId, n);
+      pad.appendChild(b);
+    }
+  } else numCard.classList.add("hidden");
+
+  const drawCard = document.getElementById("pl-draw-card");
+  if (!st.myFolded && st.phase === "DRAW" && st.isMyTurn) {
+    drawCard.classList.toggle("hidden", !!(st.activeQId && !st.myDrafts[st.activeQId]));
+  } else drawCard.classList.add("hidden");
+
+  const betCard = document.getElementById("pl-bet-card");
+  if (!st.myFolded && st.phase === "BETTING") {
+    if (st.chipMode === "real") {
+      betCard.classList.remove("hidden");
+      document.getElementById("pl-virtual-bet-controls").classList.add("hidden");
+      document.getElementById("pl-real-bet-controls").classList.remove("hidden");
+    } else if (st.isMyTurn) {
+      betCard.classList.remove("hidden");
+      document.getElementById("pl-virtual-bet-controls").classList.remove("hidden");
+      document.getElementById("pl-real-bet-controls").classList.add("hidden");
+      const toCall = Math.max(0, st.currentBet - st.myBet);
+      document.getElementById("pl-btn-call").textContent = toCall > 0 ? ("Колл (" + toCall + ")") : "Чек (0)";
+      const minRaise = st.currentBet + st.sb * 2;
+      const rInp = document.getElementById("pl-raise-input");
+      rInp.min = minRaise;
+      if (!rInp.value || parseInt(rInp.value, 10) < minRaise) rInp.value = minRaise;
+    } else betCard.classList.add("hidden");
+  } else betCard.classList.add("hidden");
+
+  const sdCard = document.getElementById("pl-showdown-card");
+  if (st.phase === "SHOWDOWN") {
+    sdCard.classList.remove("hidden");
+    const sdList = document.getElementById("pl-showdown-list");
+    sdList.innerHTML = "";
+    const wIds = st.winnerIds || new Array();
+    st.players.forEach(pl => {
+      const isWin = wIds.includes(pl.id);
+      const div = document.createElement("div");
+      div.className = "player-item" + (pl.folded ? " folded" : "");
+      const left = document.createElement("div");
+      const nm = document.createElement("b");
+      nm.textContent = pl.name + (isWin ? " ПОБЕДА!" : "");
+      const sub = document.createElement("div");
+      sub.style.cssText = "font-size:0.8rem; color:var(--muted);";
+      sub.textContent = pl.folded ? "Спасовал" : ("Вопросов: " + pl.qCount);
+      left.appendChild(nm); left.appendChild(sub);
+      div.appendChild(left);
+      if (!pl.folded) {
+        const bd = document.createElement("span");
+        bd.className = "badge " + (pl.busted ? "badge-red" : "badge-green");
+        bd.textContent = pl.realSum + " очков" + (pl.busted ? " (ПЕРЕБОР)" : "");
+        div.appendChild(bd);
+      }
+      sdList.appendChild(div);
+    });
+  } else sdCard.classList.add("hidden");
+}
+</script>
+</body>
+</html>
 
 
