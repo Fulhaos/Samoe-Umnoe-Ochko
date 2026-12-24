@@ -5,8 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Самое умное очко</title>
 <script>
-var p1 = ["https:/", "unpkg.com", "peerjs@1.5.4", "dist", "peerjs.min.js"].join("/");
-var p2 = ["https:/", "https://cloudflare.com", "ajax", "libs", "qrcodejs", "1.0.0", "qrcode.min.js"].join("/");
+var h1 = ["unpkg", "com"].join(".");
+var h2 = ["cdnjs", "cloudflare", "com"].join(".");
+var p1 = "https://" + h1 + "/peerjs@1.5.4/dist/peerjs.min.js";
+var p2 = "https://" + h2 + "/ajax/libs/qrcodejs/1.0.0/qrcode.min.js";
 document.write('<scr'+'ipt src="' + p1 + '"></scr'+'ipt>');
 document.write('<scr'+'ipt src="' + p2 + '"></scr'+'ipt>');
 </script>
